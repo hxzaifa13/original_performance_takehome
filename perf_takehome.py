@@ -85,93 +85,363 @@ class KernelBuilder:
 
         return slots
 
+    def build_vliw(self, slots):
+        """Pack slots into VLIW bundles respecting dependencies."""
+
+        def get_dests(engine, slot):
+            if engine in ("alu", "valu"):
+                if slot[0] == "vbroadcast":
+                    return set(range(slot[1], slot[1] + VLEN))
+                elif slot[0] == "multiply_add":
+                    return set(range(slot[1], slot[1] + VLEN))
+                return set(range(slot[1], slot[1] + VLEN)) if engine == "valu" else {slot[1]}
+            elif engine == "load":
+                if slot[0] in ("const", "load"):
+                    return {slot[1]}
+                elif slot[0] == "load_offset":
+                    return {slot[1] + slot[3]}
+                elif slot[0] == "vload":
+                    return set(range(slot[1], slot[1] + VLEN))
+            elif engine == "flow":
+                if slot[0] in ("select", "add_imm", "coreid"):
+                    return {slot[1]}
+                elif slot[0] == "vselect":
+                    return set(range(slot[1], slot[1] + VLEN))
+            return set()
+
+        def get_srcs(engine, slot):
+            srcs = set()
+            if engine in ("alu", "valu"):
+                if slot[0] == "vbroadcast":
+                    srcs.add(slot[2])
+                elif slot[0] == "multiply_add":
+                    srcs.update(range(slot[2], slot[2] + VLEN))
+                    srcs.update(range(slot[3], slot[3] + VLEN))
+                    srcs.update(range(slot[4], slot[4] + VLEN))
+                elif engine == "valu":
+                    srcs.update(range(slot[2], slot[2] + VLEN))
+                    srcs.update(range(slot[3], slot[3] + VLEN))
+                else:
+                    srcs.add(slot[2])
+                    srcs.add(slot[3])
+            elif engine == "load":
+                if slot[0] == "load":
+                    srcs.add(slot[2])
+                elif slot[0] == "load_offset":
+                    srcs.add(slot[2] + slot[3])
+                elif slot[0] == "vload":
+                    srcs.add(slot[2])
+            elif engine == "store":
+                if slot[0] == "store":
+                    srcs.update([slot[1], slot[2]])
+                elif slot[0] == "vstore":
+                    srcs.add(slot[1])
+                    srcs.update(range(slot[2], slot[2] + VLEN))
+            elif engine == "flow":
+                if slot[0] == "select":
+                    srcs.update([slot[2], slot[3], slot[4]])
+                elif slot[0] == "vselect":
+                    srcs.update(range(slot[2], slot[2] + VLEN))
+                    srcs.update(range(slot[3], slot[3] + VLEN))
+                    srcs.update(range(slot[4], slot[4] + VLEN))
+            return srcs
+
+        n = len(slots)
+        slot_info = [(get_dests(slots[i][0], slots[i][1]), get_srcs(slots[i][0], slots[i][1])) for i in range(n)]
+
+        # Compute dependencies
+        deps = [set() for _ in range(n)]
+        for i in range(n):
+            dests_i, srcs_i = slot_info[i]
+            for j in range(i):
+                dests_j, srcs_j = slot_info[j]
+                if dests_j & srcs_i:  # RAW
+                    deps[i].add(j)
+                if dests_j & dests_i:  # WAW
+                    deps[i].add(j)
+                if srcs_j & dests_i:  # WAR
+                    deps[i].add(j)
+
+        instrs = []
+        scheduled = set()
+
+        while len(scheduled) < n:
+            bundle = {}
+            counts = {k: 0 for k in SLOT_LIMITS}
+            dests_in_bundle = set()
+            srcs_in_bundle = set()
+            scheduled_this_cycle = []
+
+            for i in range(n):
+                if i in scheduled:
+                    continue
+                if not deps[i].issubset(scheduled):
+                    continue
+
+                engine, slot = slots[i]
+                limit = SLOT_LIMITS.get(engine, 1)
+                if counts[engine] >= limit:
+                    continue
+
+                dests_i, srcs_i = slot_info[i]
+                if dests_in_bundle & srcs_i:
+                    continue
+                if dests_in_bundle & dests_i:
+                    continue
+                if srcs_in_bundle & dests_i:
+                    continue
+
+                if engine not in bundle:
+                    bundle[engine] = []
+                bundle[engine].append(slot)
+                counts[engine] += 1
+                dests_in_bundle.update(dests_i)
+                srcs_in_bundle.update(srcs_i)
+                scheduled_this_cycle.append(i)
+
+            scheduled.update(scheduled_this_cycle)
+            if bundle:
+                instrs.append(bundle)
+            elif len(scheduled) < n:
+                raise RuntimeError("VLIW scheduler deadlock")
+
+        return instrs
+
     def build_kernel(
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Like reference_kernel2 but building actual instructions.
-        Scalar implementation using only scalar ALU and load/store.
+        Highly optimized vectorized kernel using walker-major ordering with
+        software pipelining and VLIW packing.
         """
+        # Scalar temps
         tmp1 = self.alloc_scratch("tmp1")
         tmp2 = self.alloc_scratch("tmp2")
-        tmp3 = self.alloc_scratch("tmp3")
-        # Scratch space addresses
-        init_vars = [
-            "rounds",
-            "n_nodes",
-            "batch_size",
-            "forest_height",
-            "forest_values_p",
-            "inp_indices_p",
-            "inp_values_p",
-        ]
-        for v in init_vars:
-            self.alloc_scratch(v, 1)
-        for i, v in enumerate(init_vars):
-            self.add("load", ("const", tmp1, i))
-            self.add("load", ("load", self.scratch[v], tmp1))
-
-        zero_const = self.scratch_const(0)
-        one_const = self.scratch_const(1)
-        two_const = self.scratch_const(2)
-
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
-        self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
-        self.add("debug", ("comment", "Starting loop"))
-
-        body = []  # array of slots
-
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
         tmp_addr = self.alloc_scratch("tmp_addr")
 
-        for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+        # Load memory pointers - use separate temp addresses to enable parallelism
+        init_vars = ["rounds", "n_nodes", "batch_size", "forest_height",
+                     "forest_values_p", "inp_indices_p", "inp_values_p"]
+        for v in init_vars:
+            self.alloc_scratch(v, 1)
 
-        body_instrs = self.build(body)
-        self.instrs.extend(body_instrs)
-        # Required to match with the yield in reference_kernel2
+        # Allocate temp addresses for each init var
+        init_tmp_addrs = [self.alloc_scratch(f"init_tmp_{i}") for i in range(len(init_vars))]
+
+        # Build init with VLIW packing - all const loads can be parallel
+        early_init_slots = []
+        for i, v in enumerate(init_vars):
+            early_init_slots.append(("load", ("const", init_tmp_addrs[i], i)))
+        # Then all memory loads can be parallel (different destinations)
+        for i, v in enumerate(init_vars):
+            early_init_slots.append(("load", ("load", self.scratch[v], init_tmp_addrs[i])))
+
+        early_init_instrs = self.build_vliw(early_init_slots)
+        self.instrs.extend(early_init_instrs)
+
+        # Now build the rest of init with VLIW packing
+        init_slots = []
+
+        # Constants - all can be parallel
+        zero_const = self.alloc_scratch("zero_const")
+        one_const = self.alloc_scratch("one_const")
+        two_const = self.alloc_scratch("two_const")
+        init_slots.append(("load", ("const", zero_const, 0)))
+        init_slots.append(("load", ("const", one_const, 1)))
+        init_slots.append(("load", ("const", two_const, 2)))
+        self.const_map[0] = zero_const
+        self.const_map[1] = one_const
+        self.const_map[2] = two_const
+
+        # Pre-allocate hash scalar constants (12 consts - 6 stages × 2)
+        hash_scalar_consts = []
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            c1 = self.alloc_scratch(f"hc1_{hi}")
+            c2 = self.alloc_scratch(f"hc2_{hi}")
+            init_slots.append(("load", ("const", c1, val1)))
+            init_slots.append(("load", ("const", c2, val3)))
+            self.const_map[val1] = c1
+            self.const_map[val3] = c2
+            hash_scalar_consts.append((c1, c2))
+
+        # Vector constants - depend on scalar consts
+        vzero = self.alloc_scratch("vzero", VLEN)
+        vone = self.alloc_scratch("vone", VLEN)
+        vtwo = self.alloc_scratch("vtwo", VLEN)
+        init_slots.append(("valu", ("vbroadcast", vzero, zero_const)))
+        init_slots.append(("valu", ("vbroadcast", vone, one_const)))
+        init_slots.append(("valu", ("vbroadcast", vtwo, two_const)))
+
+        vn_nodes = self.alloc_scratch("vn_nodes", VLEN)
+        init_slots.append(("valu", ("vbroadcast", vn_nodes, self.scratch["n_nodes"])))
+
+        vforest_values_p = self.alloc_scratch("vforest_values_p", VLEN)
+        init_slots.append(("valu", ("vbroadcast", vforest_values_p, self.scratch["forest_values_p"])))
+
+        # Pre-broadcast hash constants
+        hash_consts = []
+        for hi, (c1, c2) in enumerate(hash_scalar_consts):
+            vconst1 = self.alloc_scratch(f"vhash_c1_{hi}", VLEN)
+            vconst2 = self.alloc_scratch(f"vhash_c2_{hi}", VLEN)
+            init_slots.append(("valu", ("vbroadcast", vconst1, c1)))
+            init_slots.append(("valu", ("vbroadcast", vconst2, c2)))
+            hash_consts.append((vconst1, vconst2))
+
+        # Pack remaining init with VLIW
+        init_instrs = self.build_vliw(init_slots)
+        self.instrs.extend(init_instrs)
         self.instrs.append({"flow": [("pause",)]})
+
+        # Allocate streams - 23 streams for 2 groups (23+9)
+        N_STREAMS = 23
+        n_vectors = batch_size // VLEN
+        n_groups = (n_vectors + N_STREAMS - 1) // N_STREAMS
+
+        streams = []
+        for s in range(N_STREAMS):
+            idx = self.alloc_scratch(f"vidx_{s}", VLEN)
+            val = self.alloc_scratch(f"vval_{s}", VLEN)
+            node_val = self.alloc_scratch(f"vnode_{s}", VLEN)
+            addr = self.alloc_scratch(f"vaddr_{s}", VLEN)
+            htmp1 = self.alloc_scratch(f"vhtmp1_{s}", VLEN)
+            htmp2 = self.alloc_scratch(f"vhtmp2_{s}", VLEN)
+            vtmp_cmp = self.alloc_scratch(f"vtmp_cmp_{s}", VLEN)
+            streams.append((idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp))
+
+        # Pre-allocate all offset constants BEFORE body to enable VLIW packing
+        offset_const_slots = []
+        offset_const_addrs = {}
+        for v in range(n_vectors):
+            offset = v * VLEN
+            if offset not in self.const_map:
+                addr = self.alloc_scratch(f"offset_{v}")
+                offset_const_slots.append(("load", ("const", addr, offset)))
+                self.const_map[offset] = addr
+            offset_const_addrs[v] = self.const_map[offset]
+
+        # Pack offset const loads with VLIW
+        if offset_const_slots:
+            offset_instrs = self.build_vliw(offset_const_slots)
+            self.instrs.extend(offset_instrs)
+
+        body = []
+
+        for group in range(n_groups):
+            base_vec = group * N_STREAMS
+            active = min(N_STREAMS, n_vectors - base_vec)
+
+            # Load initial idx/val with pipelined start of round 0
+            # Compute all load addresses first
+            for s in range(active):
+                vec_idx = base_vec + s
+                offset_const = offset_const_addrs[vec_idx]
+                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
+                body.append(("alu", ("+", addr, self.scratch["inp_indices_p"], offset_const)))
+                body.append(("alu", ("+", htmp1, self.scratch["inp_values_p"], offset_const)))
+            # Interleave initial loads
+            for s in range(active):
+                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
+                body.append(("load", ("vload", idx, addr)))
+                body.append(("load", ("vload", val, htmp1)))
+
+            # Process all rounds (walker-major with pipelining)
+            # Pipeline structure: overlap stream N's loads with stream N-1's compute
+            # But also try to overlap across round boundaries
+            for rnd in range(rounds):
+                s0 = streams[0]
+
+                if active == 1:
+                    # Single stream - no pipelining possible
+                    body.append(("valu", ("+", s0[3], s0[0], vforest_values_p)))
+                    for lane in range(VLEN):
+                        body.append(("load", ("load_offset", s0[2], s0[3], lane)))
+                    # Compute
+                    idx_l, val_l, node_l, addr_l, h1_l, h2_l, cmp_l = s0
+                    body.append(("valu", ("^", val_l, val_l, node_l)))
+                    for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+                        vconst1, vconst2 = hash_consts[hi]
+                        body.append(("valu", (op1, h1_l, val_l, vconst1)))
+                        body.append(("valu", (op3, h2_l, val_l, vconst2)))
+                        body.append(("valu", (op2, val_l, h1_l, h2_l)))
+                    body.append(("valu", ("%", h1_l, val_l, vtwo)))
+                    body.append(("valu", ("+", h1_l, h1_l, vone)))
+                    body.append(("valu", ("multiply_add", idx_l, idx_l, vtwo, h1_l)))
+                    body.append(("valu", ("<", cmp_l, idx_l, vn_nodes)))
+                    body.append(("flow", ("vselect", idx_l, cmp_l, idx_l, vzero)))
+                else:
+                    # Multiple streams - use software pipelining
+                    # Compute addresses for streams 0 and 1 in parallel
+                    s1 = streams[1]
+                    body.append(("valu", ("+", s0[3], s0[0], vforest_values_p)))
+                    body.append(("valu", ("+", s1[3], s1[0], vforest_values_p)))
+
+                    # Load stream 0 data
+                    for lane in range(VLEN):
+                        body.append(("load", ("load_offset", s0[2], s0[3], lane)))
+
+                    # Streams 1..N-1: pipeline compute with next stream's loads
+                    for s in range(1, active):
+                        curr = streams[s]
+                        prev = streams[s-1]
+                        idx_c, val_c, node_c, addr_c, h1_c, h2_c, cmp_c = curr
+                        idx_p, val_p, node_p, addr_p, h1_p, h2_p, cmp_p = prev
+
+                        # Compute addr for next stream (s+1) if it exists
+                        if s + 1 < active:
+                            next_s = streams[s+1]
+                            body.append(("valu", ("+", next_s[3], next_s[0], vforest_values_p)))
+
+                        body.append(("valu", ("^", val_p, val_p, node_p)))
+                        body.append(("load", ("load_offset", node_c, addr_c, 0)))
+                        body.append(("load", ("load_offset", node_c, addr_c, 1)))
+
+                        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+                            vconst1, vconst2 = hash_consts[hi]
+                            body.append(("valu", (op1, h1_p, val_p, vconst1)))
+                            body.append(("valu", (op3, h2_p, val_p, vconst2)))
+                            body.append(("valu", (op2, val_p, h1_p, h2_p)))
+                            if hi < 3:
+                                body.append(("load", ("load_offset", node_c, addr_c, 2 + hi*2)))
+                                body.append(("load", ("load_offset", node_c, addr_c, 3 + hi*2)))
+
+                        # Index update with multiply_add
+                        body.append(("valu", ("%", h1_p, val_p, vtwo)))
+                        body.append(("valu", ("+", h1_p, h1_p, vone)))
+                        body.append(("valu", ("multiply_add", idx_p, idx_p, vtwo, h1_p)))
+                        body.append(("valu", ("<", cmp_p, idx_p, vn_nodes)))
+                        body.append(("flow", ("vselect", idx_p, cmp_p, idx_p, vzero)))
+
+                    # Last stream compute
+                    last = streams[active-1]
+                    idx_l, val_l, node_l, addr_l, h1_l, h2_l, cmp_l = last
+                    body.append(("valu", ("^", val_l, val_l, node_l)))
+                    for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+                        vconst1, vconst2 = hash_consts[hi]
+                        body.append(("valu", (op1, h1_l, val_l, vconst1)))
+                        body.append(("valu", (op3, h2_l, val_l, vconst2)))
+                        body.append(("valu", (op2, val_l, h1_l, h2_l)))
+                    body.append(("valu", ("%", h1_l, val_l, vtwo)))
+                    body.append(("valu", ("+", h1_l, h1_l, vone)))
+                    body.append(("valu", ("multiply_add", idx_l, idx_l, vtwo, h1_l)))
+                    body.append(("valu", ("<", cmp_l, idx_l, vn_nodes)))
+                    body.append(("flow", ("vselect", idx_l, cmp_l, idx_l, vzero)))
+
+            # Store final idx/val - interleave stores for idx and val
+            for s in range(active):
+                vec_idx = base_vec + s
+                offset_const = offset_const_addrs[vec_idx]
+                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
+                body.append(("alu", ("+", addr, self.scratch["inp_indices_p"], offset_const)))
+                body.append(("alu", ("+", htmp1, self.scratch["inp_values_p"], offset_const)))
+            for s in range(active):
+                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
+                body.append(("store", ("vstore", addr, idx)))
+                body.append(("store", ("vstore", htmp1, val)))
+
+        body_instrs = self.build_vliw(body)
+        self.instrs.extend(body_instrs)
+        self.instrs.append({"flow": [("pause",)]})
+
 
 BASELINE = 147734
 
@@ -191,7 +461,6 @@ def do_kernel_test(
 
     kb = KernelBuilder()
     kb.build_kernel(forest.height, len(forest.values), len(inp.indices), rounds)
-    # print(kb.instrs)
 
     value_trace = {}
     machine = Machine(
@@ -217,8 +486,6 @@ def do_kernel_test(
         if prints:
             print(machine.mem[inp_indices_p : inp_indices_p + len(inp.indices)])
             print(ref_mem[inp_indices_p : inp_indices_p + len(inp.indices)])
-        # Updating these in memory isn't required, but you can enable this check for debugging
-        # assert machine.mem[inp_indices_p:inp_indices_p+len(inp.indices)] == ref_mem[inp_indices_p:inp_indices_p+len(inp.indices)]
 
     print("CYCLES: ", machine.cycle)
     print("Speedup over baseline: ", BASELINE / machine.cycle)
@@ -245,31 +512,9 @@ class Tests(unittest.TestCase):
         # Full-scale example for performance testing
         do_kernel_test(10, 16, 256, trace=True, prints=False)
 
-    # Passing this test is not required for submission, see submission_tests.py for the actual correctness test
-    # You can uncomment this if you think it might help you debug
-    # def test_kernel_correctness(self):
-    #     for batch in range(1, 3):
-    #         for forest_height in range(3):
-    #             do_kernel_test(
-    #                 forest_height + 2, forest_height + 4, batch * 16 * VLEN * N_CORES
-    #             )
-
     def test_kernel_cycles(self):
         do_kernel_test(10, 16, 256)
 
-
-# To run all the tests:
-#    python perf_takehome.py
-# To run a specific test:
-#    python perf_takehome.py Tests.test_kernel_cycles
-# To view a hot-reloading trace of all the instructions:  **Recommended debug loop**
-# NOTE: The trace hot-reloading only works in Chrome. In the worst case if things aren't working, drag trace.json onto https://ui.perfetto.dev/
-#    python perf_takehome.py Tests.test_kernel_trace
-# Then run `python watch_trace.py` in another tab, it'll open a browser tab, then click "Open Perfetto"
-# You can then keep that open and re-run the test to see a new trace.
-
-# To run the proper checks to see which thresholds you pass:
-#    python tests/submission_tests.py
 
 if __name__ == "__main__":
     unittest.main()
