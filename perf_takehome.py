@@ -214,11 +214,6 @@ class KernelBuilder:
         Highly optimized vectorized kernel using walker-major ordering with
         software pipelining and VLIW packing.
         """
-        # Scalar temps
-        tmp1 = self.alloc_scratch("tmp1")
-        tmp2 = self.alloc_scratch("tmp2")
-        tmp_addr = self.alloc_scratch("tmp_addr")
-
         # Load memory pointers - use separate temp addresses to enable parallelism
         init_vars = ["rounds", "n_nodes", "batch_size", "forest_height",
                      "forest_values_p", "inp_indices_p", "inp_values_p"]
@@ -292,7 +287,7 @@ class KernelBuilder:
         self.instrs.extend(init_instrs)
         self.instrs.append({"flow": [("pause",)]})
 
-        # Allocate streams - 23 streams for 2 groups (23+9)
+        # Allocate streams - testing different counts
         N_STREAMS = 23
         n_vectors = batch_size // VLEN
         n_groups = (n_vectors + N_STREAMS - 1) // N_STREAMS
@@ -301,14 +296,14 @@ class KernelBuilder:
         for s in range(N_STREAMS):
             idx = self.alloc_scratch(f"vidx_{s}", VLEN)
             val = self.alloc_scratch(f"vval_{s}", VLEN)
-            node_val = self.alloc_scratch(f"vnode_{s}", VLEN)
+            node_val = self.alloc_scratch(f"vnode_{s}", VLEN)  # Also reused for cmp result
             addr = self.alloc_scratch(f"vaddr_{s}", VLEN)
             htmp1 = self.alloc_scratch(f"vhtmp1_{s}", VLEN)
             htmp2 = self.alloc_scratch(f"vhtmp2_{s}", VLEN)
-            vtmp_cmp = self.alloc_scratch(f"vtmp_cmp_{s}", VLEN)
-            streams.append((idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp))
+            # Reuse node_val for cmp since node is consumed before cmp is computed
+            streams.append((idx, val, node_val, addr, htmp1, htmp2, node_val))
 
-        # Pre-allocate all offset constants BEFORE body to enable VLIW packing
+        # Pre-allocate all offset constants - collect slots but don't build yet
         offset_const_slots = []
         offset_const_addrs = {}
         for v in range(n_vectors):
@@ -319,30 +314,34 @@ class KernelBuilder:
                 self.const_map[offset] = addr
             offset_const_addrs[v] = self.const_map[offset]
 
-        # Pack offset const loads with VLIW
-        if offset_const_slots:
-            offset_instrs = self.build_vliw(offset_const_slots)
-            self.instrs.extend(offset_instrs)
-
-        body = []
+        # Start body with offset const loads to allow interleaving with initial address computations
+        body = list(offset_const_slots)
 
         for group in range(n_groups):
             base_vec = group * N_STREAMS
             active = min(N_STREAMS, n_vectors - base_vec)
 
-            # Load initial idx/val with pipelined start of round 0
-            # Compute all load addresses first
+            # Load initial idx/val with pipelined address computation
+            # Compute first stream's addresses
+            vec_idx = base_vec
+            offset_const = offset_const_addrs[vec_idx]
+            idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[0]
+            body.append(("alu", ("+", addr, self.scratch["inp_indices_p"], offset_const)))
+            body.append(("alu", ("+", htmp1, self.scratch["inp_values_p"], offset_const)))
+
+            # Pipeline: compute stream s+1 addresses while loading stream s
             for s in range(active):
-                vec_idx = base_vec + s
-                offset_const = offset_const_addrs[vec_idx]
-                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
-                body.append(("alu", ("+", addr, self.scratch["inp_indices_p"], offset_const)))
-                body.append(("alu", ("+", htmp1, self.scratch["inp_values_p"], offset_const)))
-            # Interleave initial loads
-            for s in range(active):
-                idx, val, node_val, addr, htmp1, htmp2, vtmp_cmp = streams[s]
-                body.append(("load", ("vload", idx, addr)))
-                body.append(("load", ("vload", val, htmp1)))
+                curr = streams[s]
+                # Compute next stream's addresses if it exists
+                if s + 1 < active:
+                    next_s = streams[s + 1]
+                    next_vec_idx = base_vec + s + 1
+                    next_offset = offset_const_addrs[next_vec_idx]
+                    body.append(("alu", ("+", next_s[3], self.scratch["inp_indices_p"], next_offset)))
+                    body.append(("alu", ("+", next_s[4], self.scratch["inp_values_p"], next_offset)))
+                # Load current stream
+                body.append(("load", ("vload", curr[0], curr[3])))
+                body.append(("load", ("vload", curr[1], curr[4])))
 
             # Process all rounds (walker-major with pipelining)
             # Pipeline structure: overlap stream N's loads with stream N-1's compute
